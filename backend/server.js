@@ -9,38 +9,51 @@ const pool = require("./db");
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// ===============================
+// =====================================
 // MIDDLEWARE
-// ===============================
+// =====================================
 
-// Security headers
 app.use(helmet());
-
-// Parse JSON requests
 app.use(express.json({ limit: "20kb" }));
-
-// Parse form data
 app.use(express.urlencoded({ extended: true }));
 
-// Serve frontend files
 app.use(express.static(path.join(__dirname, "../public")));
 
-// ===============================
+// =====================================
 // HEALTH CHECK
-// ===============================
+// =====================================
 
-app.get("/api/health", (req, res) => {
-    res.status(200).json({
-        success: true,
-        message: "PixelGrow API is running",
-    });
+app.get("/api/health", async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT
+                current_database() AS database,
+                current_schema() AS schema,
+                to_regclass('public.leads') AS leads_table
+        `);
+
+        res.status(200).json({
+            success: true,
+            message: "PixelGrow API is running",
+            database: result.rows[0].database,
+            schema: result.rows[0].schema,
+            leadsTable: result.rows[0].leads_table
+        });
+
+    } catch (error) {
+        console.error("Health check error:", error.message);
+
+        res.status(500).json({
+            success: false,
+            message: "Database health check failed"
+        });
+    }
 });
 
-// ===============================
+// =====================================
 // ENQUIRY API
-// NO RATE LIMIT
-// UNLIMITED APPLICATION-LEVEL SUBMISSIONS
-// ===============================
+// NO APPLICATION RATE LIMIT
+// =====================================
 
 app.post("/api/enquiries", async (req, res) => {
     try {
@@ -52,7 +65,7 @@ app.post("/api/enquiries", async (req, res) => {
             message
         } = req.body;
 
-        // Validate required fields
+        // Required field validation
         if (
             !fullName ||
             !mobile ||
@@ -62,18 +75,16 @@ app.post("/api/enquiries", async (req, res) => {
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Please enter valid details."
+                message: "All fields are required."
             });
         }
 
-        // Clean input
         const cleanFullName = String(fullName).trim();
         const cleanMobile = String(mobile).trim();
         const cleanEmail = String(email).trim();
         const cleanService = String(service).trim();
         const cleanMessage = String(message).trim();
 
-        // Validate empty values
         if (
             !cleanFullName ||
             !cleanMobile ||
@@ -83,11 +94,10 @@ app.post("/api/enquiries", async (req, res) => {
         ) {
             return res.status(400).json({
                 success: false,
-                message: "All fields are required."
+                message: "Please enter valid details."
             });
         }
 
-        // Validate email
         const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
         if (!emailRegex.test(cleanEmail)) {
@@ -97,22 +107,23 @@ app.post("/api/enquiries", async (req, res) => {
             });
         }
 
-        // Insert enquiry into PostgreSQL
+        // Insert into the existing public.leads table.
+        // Set status explicitly to avoid a missing-default issue.
         const result = await pool.query(
-            `INSERT INTO leads
-            (full_name, mobile, email, service, message)
-            VALUES ($1, $2, $3, $4, $5)
-            RETURNING id`,
+            `INSERT INTO public.leads
+                (full_name, mobile, email, service, message, status)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id`,
             [
                 cleanFullName,
                 cleanMobile,
                 cleanEmail,
                 cleanService,
-                cleanMessage
+                cleanMessage,
+                "new"
             ]
         );
 
-        // Success response
         return res.status(201).json({
             success: true,
             message: "Your enquiry has been submitted successfully!",
@@ -120,18 +131,21 @@ app.post("/api/enquiries", async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Enquiry submission error:", error);
+        console.error("Enquiry submission error:", {
+            message: error.message,
+            code: error.code
+        });
 
         return res.status(500).json({
             success: false,
-            message: "Something went wrong. Please try again."
+            message: "Unable to submit your enquiry. Please try again."
         });
     }
 });
 
-// ===============================
+// =====================================
 // 404 HANDLER
-// ===============================
+// =====================================
 
 app.use((req, res) => {
     res.status(404).json({
@@ -140,12 +154,12 @@ app.use((req, res) => {
     });
 });
 
-// ===============================
+// =====================================
 // GLOBAL ERROR HANDLER
-// ===============================
+// =====================================
 
 app.use((err, req, res, next) => {
-    console.error("Server error:", err);
+    console.error("Server error:", err.message);
 
     res.status(500).json({
         success: false,
@@ -153,23 +167,33 @@ app.use((err, req, res, next) => {
     });
 });
 
-// ===============================
+// =====================================
 // START SERVER
-// ===============================
+// =====================================
 
 async function startServer() {
     try {
-        // Check database connection
-        await pool.query("SELECT 1");
+        const result = await pool.query(`
+            SELECT
+                current_database() AS database,
+                current_schema() AS schema,
+                to_regclass('public.leads') AS leads_table
+        `);
 
-        console.log("PostgreSQL database connected successfully");
+        console.log("=================================");
+        console.log("       PIXELGROW SERVER");
+        console.log("=================================");
+        console.log("Database:", result.rows[0].database);
+        console.log("Schema:", result.rows[0].schema);
+        console.log("Leads table:", result.rows[0].leads_table);
+        console.log("Database: Connected");
 
         app.listen(PORT, "0.0.0.0", () => {
             console.log(`PixelGrow server running on port ${PORT}`);
         });
 
     } catch (error) {
-        console.error("Database connection failed:", error);
+        console.error("Database connection failed:", error.message);
         process.exit(1);
     }
 }
