@@ -1,60 +1,68 @@
 
 const express = require("express");
-const path = require("path");
-const helmet = require("helmet");
+const { Pool } = require("pg");
+const cors = require("cors");
 require("dotenv").config();
 
-const pool = require("./db");
-
 const app = express();
+
 const PORT = process.env.PORT || 5000;
 
-// =====================================
-// MIDDLEWARE
-// =====================================
-
-app.use(helmet());
-
-app.use(express.json({ limit: "20kb" }));
+// Middleware
+app.use(cors());
+app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-app.use(express.static(path.join(__dirname, "../public")));
-
-// =====================================
-// HEALTH CHECK
-// =====================================
-
-app.get("/api/health", async (req, res) => {
-    try {
-        const result = await pool.query(`
-            SELECT
-                current_database() AS database,
-                current_schema() AS schema,
-                to_regclass('public.leads') AS leads_table
-        `);
-
-        res.status(200).json({
-            success: true,
-            message: "PixelGrow API is running",
-            database: result.rows[0].database,
-            schema: result.rows[0].schema,
-            leadsTable: result.rows[0].leads_table
-        });
-
-    } catch (error) {
-        console.error("Health check error:", error.message);
-
-        res.status(500).json({
-            success: false,
-            message: "Database health check failed"
-        });
-    }
+// PostgreSQL connection
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: {
+        rejectUnauthorized: false
+    },
+    connectionTimeoutMillis: 10000
 });
 
-// =====================================
-// DATABASE DIAGNOSTIC
-// =====================================
+// Check database connection
+pool.on("connect", () => {
+    console.log("PostgreSQL connected successfully");
+});
 
+pool.on("error", (err) => {
+    console.error("Unexpected database error:", err.message);
+});
+
+// Create leads table automatically
+async function initializeDatabase() {
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS public.leads (
+                id SERIAL PRIMARY KEY,
+                full_name VARCHAR(255) NOT NULL,
+                mobile VARCHAR(20) NOT NULL,
+                email VARCHAR(255) NOT NULL,
+                service VARCHAR(255),
+                message TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+
+        console.log("Leads table verified successfully");
+
+    } catch (error) {
+        console.error("Database initialization failed:", error.message);
+        throw error;
+    }
+}
+
+// Health check
+app.get("/", (req, res) => {
+    res.json({
+        success: true,
+        message: "PixelGrow API is running"
+    });
+});
+
+// Database diagnostic
 app.get("/api/db-check", async (req, res) => {
     try {
         const result = await pool.query(`
@@ -62,204 +70,121 @@ app.get("/api/db-check", async (req, res) => {
                 current_database() AS database,
                 current_user AS username,
                 current_schema() AS schema,
-                current_setting('search_path') AS search_path,
-                to_regclass('public.leads') AS leads_table,
-                inet_server_addr()::text AS server_address,
-                inet_server_port() AS server_port
+                inet_server_addr() AS server_address,
+                inet_server_port() AS server_port,
+                to_regclass('public.leads') AS leads_table
         `);
 
-        res.status(200).json({
+        res.json({
             success: true,
             message: "Database diagnostic completed",
             databaseDetails: result.rows[0]
         });
 
     } catch (error) {
-        console.error("Database diagnostic error:", error.message);
+        console.error("Database check error:", error);
 
         res.status(500).json({
             success: false,
-            message: "Database diagnostic failed"
+            message: "Database diagnostic failed",
+            error: error.message
         });
     }
 });
 
-// =====================================
-// ENQUIRY API
-// NO APPLICATION RATE LIMIT
-// =====================================
+// Submit customer lead
+app.post("/api/leads", async (req, res) => {
 
-app.post("/api/enquiries", async (req, res) => {
+    const {
+        full_name,
+        fullName,
+        mobile,
+        email,
+        service,
+        message
+    } = req.body;
+
+    const customerName = full_name || fullName;
+
+    // Validate required fields
+    if (
+        !customerName ||
+        !mobile ||
+        !email
+    ) {
+        return res.status(400).json({
+            success: false,
+            message: "Please enter valid details."
+        });
+    }
+
     try {
-        const {
-            fullName,
-            mobile,
-            email,
-            service,
-            message
-        } = req.body || {};
-
-        // Validate required fields
-        if (
-            !fullName ||
-            !mobile ||
-            !email ||
-            !service ||
-            !message
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "All fields are required."
-            });
-        }
-
-        // Clean input
-        const cleanFullName = String(fullName).trim();
-        const cleanMobile = String(mobile).trim();
-        const cleanEmail = String(email).trim();
-        const cleanService = String(service).trim();
-        const cleanMessage = String(message).trim();
-
-        if (
-            !cleanFullName ||
-            !cleanMobile ||
-            !cleanEmail ||
-            !cleanService ||
-            !cleanMessage
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter valid details."
-            });
-        }
-
-        // Validate email
-        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-        if (!emailRegex.test(cleanEmail)) {
-            return res.status(400).json({
-                success: false,
-                message: "Please enter a valid email address."
-            });
-        }
-
-        // Verify table exists in the connected database
-        const tableCheck = await pool.query(`
-            SELECT to_regclass('public.leads') AS table_name
-        `);
-
-        if (!tableCheck.rows[0].table_name) {
-            console.error(
-                "Leads table missing in connected database:",
-                tableCheck.rows[0]
-            );
-
-            return res.status(500).json({
-                success: false,
-                message: "Leads table not found in the connected database."
-            });
-        }
-
-        // Save enquiry in PostgreSQL
         const result = await pool.query(
             `INSERT INTO public.leads
-                (full_name, mobile, email, service, message, status)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING id`,
+            (full_name, mobile, email, service, message)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING *`,
             [
-                cleanFullName,
-                cleanMobile,
-                cleanEmail,
-                cleanService,
-                cleanMessage,
-                "new"
+                customerName.trim(),
+                String(mobile).trim(),
+                email.trim(),
+                service || "",
+                message || ""
             ]
-        );
-
-        console.log(
-            "New enquiry saved successfully. ID:",
-            result.rows[0].id
         );
 
         return res.status(201).json({
             success: true,
             message: "Your enquiry has been submitted successfully!",
-            enquiryId: result.rows[0].id
+            lead: result.rows[0]
         });
 
     } catch (error) {
-        console.error("Enquiry submission error:", {
-            message: error.message,
-            code: error.code,
-            detail: error.detail
-        });
+        console.error("Lead submission error:", error);
 
         return res.status(500).json({
             success: false,
-            message: "Unable to submit your enquiry. Please try again."
+            message: "Unable to submit your enquiry.",
+            error: error.message
         });
     }
 });
 
-// =====================================
-// 404 HANDLER
-// =====================================
-
-app.use((req, res) => {
-    res.status(404).json({
-        success: false,
-        message: "API endpoint not found."
-    });
-});
-
-// =====================================
-// GLOBAL ERROR HANDLER
-// =====================================
-
-app.use((err, req, res, next) => {
-    console.error("Server error:", err.message);
-
-    res.status(500).json({
-        success: false,
-        message: "Internal server error."
-    });
-});
-
-// =====================================
-// START SERVER
-// =====================================
-
-async function startServer() {
+// Get all leads
+app.get("/api/leads", async (req, res) => {
     try {
-        const result = await pool.query(`
-            SELECT
-                current_database() AS database,
-                current_schema() AS schema,
-                to_regclass('public.leads') AS leads_table
-        `);
+        const result = await pool.query(
+            `SELECT * FROM public.leads ORDER BY created_at DESC`
+        );
 
-        console.log("=================================");
-        console.log("       PIXELGROW SERVER");
-        console.log("=================================");
-
-        console.log("Database:", result.rows[0].database);
-        console.log("Schema:", result.rows[0].schema);
-        console.log("Leads table:", result.rows[0].leads_table);
-
-        console.log("Database: Connected");
-
-        app.listen(PORT, "0.0.0.0", () => {
-            console.log(
-                `PixelGrow server running on port ${PORT}`
-            );
+        res.json({
+            success: true,
+            total: result.rowCount,
+            leads: result.rows
         });
 
     } catch (error) {
-        console.error(
-            "Database connection failed:",
-            error.message
-        );
+        console.error("Fetch leads error:", error);
 
+        res.status(500).json({
+            success: false,
+            message: "Unable to fetch leads.",
+            error: error.message
+        });
+    }
+});
+
+// Start server after database initialization
+async function startServer() {
+    try {
+        await initializeDatabase();
+
+        app.listen(PORT, "0.0.0.0", () => {
+            console.log(`PixelGrow API running on port ${PORT}`);
+        });
+
+    } catch (error) {
+        console.error("Server startup failed:", error.message);
         process.exit(1);
     }
 }
